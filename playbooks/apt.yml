@@ -1,756 +1,856 @@
 ---
-- name: APT Update & Upgrade mit Backup und Logging
+# Ubuntu >= 22.04 / Debian >= 12; Ansible Core >= 2.12 empfohlen.
+# Ausgelegt fuer SSH-verwaltete, systemd-basierte VMs und LXC.
+# Keine System-/etc-Backups, keine Snapshots, kein automatisches Entfernen von Locks.
+- name: APT Patchmanagement mit SSH-Schutz und zentralem Ergebnisbericht
   hosts: LinuxUbuntu
   become: true
-  become_method: sudo
   become_user: root
+  become_method: sudo
   gather_facts: true
+  serial: "{{ patch_batch_size | default(2) }}"
+  any_errors_fatal: true
 
   vars:
-    backup_root: "/var/backups"
-
-    # Maximale Wartezeit auf einen belegten APT/dpkg-Lock.
-    # Bei dauerhaft blockiertem APT soll nicht 5 Minuten pro Versuch
-    # gewartet werden.
+    patch_batch_size: 2
     apt_lock_timeout: 60
-
-    # apt update wird nur ausgeführt, wenn der Paketcache älter
-    # als eine Stunde ist.
     apt_cache_valid_time: 3600
+    apt_update_attempts: 3
+    apt_retry_delay: 15
+    patch_async_timeout: 28800
+    patch_report_root: /var/log/ansible-apt
+    patch_controller_report_root: "{{ playbook_dir }}/apt_reports"
+    patch_report_retention_days: 30
+    patch_min_free_mb: 512
+    patch_min_boot_mb: 100
+    patch_min_free_inodes: 1000
 
+    # Dist-Upgrade darf standardmaessig keine Pakete entfernen.
+    patch_allow_removals: false
+    patch_autoremove: false
+    patch_autoclean: true
+    patch_auto_reboot: false
+    patch_reboot_timeout: 600
+    patch_fail_new_services: true
+
+    # Optional: true bricht den Lauf vor der Installation ab, wenn neue
+    # OpenSSH-Pakete vorgesehen sind. Bei false werden SSH-Sicherheitsupdates installiert
+    # und die Standard-Serverkonfiguration lokal geschuetzt.
+    patch_skip_openssh_upgrade: false
+    patch_protected_package_regex: '^(openssh($|-)|ssh$|sudo$|systemd($|-)|python3($|-)|libpam($|-)|netplan($|-)|ifupdown($|-)|grub($|-)|cloud-init$|linux-(generic|virtual|image-generic|image-virtual|headers-generic))'
+
+    # Optionaler Matrix-Bericht pro Host (Token niemals hier im Klartext).
+    patch_matrix_enabled: false
+    patch_matrix_url: "https://matrix.taglar.feste-ip.net"
+    patch_matrix_room_id: ""
+    patch_matrix_access_token: "{{ lookup('env', 'MATRIX_ACCESS_TOKEN') }}"
 
   pre_tasks:
+    - name: Unterstuetzte Betriebssysteme und Parameter pruefen
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution in ['Ubuntu', 'Debian']
+          - (ansible_distribution == 'Ubuntu' and ansible_distribution_version is version('22.04', '>=')) or (ansible_distribution == 'Debian' and ansible_distribution_major_version | int >= 12)
+          - apt_lock_timeout | int > 0
+          - apt_cache_valid_time | int >= 0
+          - apt_update_attempts | int >= 1
+          - apt_retry_delay | int >= 0
+          - patch_async_timeout | int >= 3600
+          - patch_report_retention_days | int >= 1
+          - patch_min_free_mb | int > 0
+          - patch_min_boot_mb | int > 0
+          - patch_min_free_inodes | int > 0
+        fail_msg: "Nicht unterstuetztes System oder ungueltige Patchparameter."
 
-    # ============================================================
-    # Einmaligen globalen Zeitstempel erzeugen
-    # ============================================================
-
-    - name: Generiere globalen Zeitstempel
-      run_once: true
+    - name: Einmalige Lauf-ID auf dem Controller setzen
+      ansible.builtin.set_fact:
+        apt_patch_run_id: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-{{ 999999999 | random }}"
       delegate_to: localhost
-      vars:
-        ts_command: "date +%Y-%m-%d_%H%M%S"
-      ansible.builtin.set_fact:
-        generated_backup_date: "{{ lookup('pipe', ts_command) }}"
-
-    - name: Globalen Zeitstempel an alle Hosts weitergeben
+      delegate_facts: true
+      become: false
       run_once: true
-      ansible.builtin.add_host:
-        name: "global_vars_holder"
-        backup_date: "{{ generated_backup_date }}"
+      when: hostvars['localhost'].apt_patch_run_id is not defined
 
-    - name: Hole globalen Zeitstempel aus global_vars_holder
+    - name: Berichtspfade festlegen
       ansible.builtin.set_fact:
-        backup_date: "{{ hostvars['global_vars_holder'].backup_date }}"
-        backup_dir: "{{ backup_root }}/apt_config_{{ hostvars['global_vars_holder'].backup_date }}"
-        diff_log: "{{ backup_root }}/apt_config_{{ hostvars['global_vars_holder'].backup_date }}/apt_diff.log"
-        new_files_log: "{{ backup_root }}/apt_config_{{ hostvars['global_vars_holder'].backup_date }}/new_config_files.log"
+        patch_run_id: "{{ hostvars['localhost'].apt_patch_run_id }}"
+        patch_host_slug: "{{ inventory_hostname | regex_replace('[^A-Za-z0-9_.-]', '_') }}-{{ inventory_hostname | hash('sha256') | truncate(10, true, '') }}"
 
+    - name: Matrix-Konfiguration pruefen, falls aktiviert
+      ansible.builtin.assert:
+        that:
+          - patch_matrix_url is match('^https://')
+          - patch_matrix_room_id | length > 0
+          - patch_matrix_access_token | length > 0
+        fail_msg: "Matrix-URL, Room-ID und MATRIX_ACCESS_TOKEN erforderlich."
+      no_log: true
+      when: patch_matrix_enabled | bool
 
   tasks:
-
-    # ============================================================
-    # Backup-Verzeichnisse
-    # ============================================================
-
-    - name: Stelle korrektes /var/backups Verzeichnis sicher
-      ansible.builtin.file:
-        path: "{{ backup_root }}"
-        state: directory
-        owner: root
-        group: root
-        mode: '0755'
-
-    - name: Backup-Verzeichnis für diesen Lauf anlegen
-      ansible.builtin.file:
-        path: "{{ backup_dir }}"
-        state: directory
-        owner: root
-        group: root
-        mode: '0755'
-
-
-    # ============================================================
-    # APT / DPKG VORAB-DIAGNOSE
-    #
-    # Zeigt vor dem eigentlichen apt update:
-    # - vorhandene Lock-Dateien
-    # - Prozesse, die Locks halten
-    # - laufende apt/dpkg/unattended Prozesse
-    # - Status der systemd APT-Dienste
-    # - Status der APT-Timer
-    # ============================================================
-
-    - name: Prüfe APT-Locks und laufende Paketprozesse
+    - name: Lokalen APT-Lauf ausfuehren (Check Mode = reine Simulation)
       ansible.builtin.shell: |
-        echo "===== APT / DPKG LOCKS ====="
+        python3 - <<'PYTHON'
+        import datetime
+        import fcntl
+        import hashlib
+        import json
+        import os
+        import re
+        import shlex
+        import shutil
+        import stat
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        from pathlib import Path
 
-        for lock in \
-          /var/lib/dpkg/lock \
-          /var/lib/dpkg/lock-frontend \
-          /var/lib/apt/lists/lock \
-          /var/cache/apt/archives/lock
-        do
-          echo
-          echo "--- $lock ---"
+        os.umask(0o077)
 
-          if [ -e "$lock" ]; then
-            fuser -v "$lock" 2>&1 || echo "Kein Prozess hält diesen Lock."
-          else
-            echo "Lock-Datei existiert nicht."
-          fi
-        done
+        def flag(name):
+            return os.environ[name].lower() in ("1", "true", "yes", "on")
 
-        echo
-        echo "===== LAUFENDE APT / DPKG PROZESSE ====="
+        def integer(name):
+            return int(os.environ[name])
 
-        ps -eo pid,ppid,etime,state,wchan:30,cmd \
-          | grep -E '[a]pt|[d]pkg|[u]nattended' \
-          || echo "Keine laufenden APT/DPKG-Prozesse gefunden."
+        def utc():
+            return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-        echo
-        echo "===== SYSTEMD APT SERVICES ====="
+        dry = flag("PATCH_DRY_RUN")
+        run_id = os.environ["PATCH_RUN_ID"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+            raise RuntimeError("Ungueltige Lauf-ID")
+        root = Path(os.environ["PATCH_REPORT_ROOT"])
+        if not root.is_absolute() or root in (Path("/"), Path("/var"), Path("/var/log")):
+            raise RuntimeError("Ungueltiges Berichtsverzeichnis")
+        report_dir = root / run_id
+        report = {
+            "host": os.environ["PATCH_HOST"], "run_id": run_id,
+            "started": utc(), "check_mode": dry, "status": "FAILED",
+            "warnings": [], "ssh": {"restored": [], "quarantined": []},
+            "report_dir": None if dry else str(report_dir),
+        }
+        log = None
+        def logwrite(message):
+            if log:
+                log.write(str(message) + "\n")
+                log.flush()
 
-        systemctl --no-pager --full status \
-          apt-daily.service \
-          apt-daily-upgrade.service \
-          unattended-upgrades.service \
-          2>&1 || true
+        env = os.environ.copy()
+        env.update({
+            "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive",
+            # UCF-Konfigurationen ebenfalls moeglichst beibehalten.
+            "UCF_FORCE_CONFFOLD": "1",
+        })
+        env.pop("UCF_FORCE_CONFFNEW", None)
 
-        echo
-        echo "===== SYSTEMD APT TIMER ====="
+        def run(args, check=True, timeout=None, record=True):
+            if record:
+                logwrite("$ " + shlex.join([str(x) for x in args]))
+            try:
+                p = subprocess.run([str(x) for x in args], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, errors="replace", timeout=timeout)
+            except subprocess.TimeoutExpired as e:
+                if isinstance(e.stdout, bytes):
+                    logwrite(e.stdout.decode(errors="replace"))
+                elif e.stdout:
+                    logwrite(e.stdout)
+                raise RuntimeError("Zeitlimit bei " + str(args[0])) from e
+            if record:
+                logwrite(p.stdout)
+            if check and p.returncode != 0:
+                raise RuntimeError(f"{args[0]} fehlgeschlagen (RC {p.returncode}); siehe Log.")
+            return p
 
-        systemctl --no-pager --full list-timers \
-          apt-daily.timer \
-          apt-daily-upgrade.timer \
-          2>&1 || true
+        def read_logs():
+            for path in ("/var/log/apt/history.log", "/var/log/apt/term.log",
+                         "/var/log/dpkg.log", "/var/log/unattended-upgrades/unattended-upgrades.log",
+                         "/var/log/unattended-upgrades/unattended-upgrades-dpkg.log"):
+                if Path(path).is_file():
+                    run(["tail", "-n", "50", path], check=False, timeout=15)
 
+        def diagnostics():
+            for cmd in (["lslocks"], ["ps", "-eo", "pid,ppid,etime,state,wchan:30,comm"],
+                        ["systemctl", "--no-pager", "--full", "status",
+                         "apt-daily.service", "apt-daily-upgrade.service", "unattended-upgrades.service"],
+                        ["systemctl", "--no-pager", "list-timers", "apt-daily.timer", "apt-daily-upgrade.timer"]):
+                if shutil.which(cmd[0]):
+                    try:
+                        run(cmd, check=False, timeout=20)
+                    except Exception as exc:
+                        logwrite(f"Diagnose: {exc}")
+            for lock in ("/var/lib/dpkg/lock", "/var/lib/dpkg/lock-frontend",
+                         "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock"):
+                if shutil.which("fuser") and Path(lock).exists():
+                    try:
+                        run(["fuser", "-v", lock], check=False, timeout=10)
+                    except Exception as exc:
+                        logwrite(f"Diagnose: {exc}")
+
+        def health():
+            audit = run(["dpkg", "--audit"], timeout=60)
+            if audit.stdout.strip():
+                raise RuntimeError("dpkg --audit meldet einen unvollstaendigen Paketzustand.")
+            run(["apt-get", "-o", "DPkg::Lock::Timeout=" + str(integer("PATCH_LOCK_TIMEOUT")),
+                 "check"], timeout=integer("PATCH_LOCK_TIMEOUT") + 120)
+
+        def disk():
+            results = {}
+            for name in ("/", "/var", "/boot"):
+                if not Path(name).exists():
+                    continue
+                v = os.statvfs(name)
+                free = v.f_bavail * v.f_frsize // (1024 * 1024)
+                minimum = integer("PATCH_MIN_BOOT_MB") if name == "/boot" else integer("PATCH_MIN_FREE_MB")
+                results[name] = {"free_mb": free, "free_inodes": v.f_favail}
+                if free < minimum or (v.f_files > 0 and v.f_favail < integer("PATCH_MIN_INODES")):
+                    report["disk"] = results
+                    raise RuntimeError("Zu wenig Speicherplatz oder Inodes: " + name)
+            return results
+
+        def packages():
+            p = run(["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${db:Status-Status}\n"],
+                    record=False, timeout=120)
+            result = {}
+            for line in p.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) == 3 and parts[2] == "installed":
+                    result[parts[0]] = parts[1]
+            return result
+
+        def changes(before, after):
+            return {
+                "installed": [{"package": k, "version": after[k]} for k in sorted(after.keys() - before.keys())],
+                "removed": [{"package": k, "version": before[k]} for k in sorted(before.keys() - after.keys())],
+                "updated": [{"package": k, "before": before[k], "after": after[k]}
+                            for k in sorted(before.keys() & after.keys()) if before[k] != after[k]],
+            }
+
+        systemd = Path("/run/systemd/system").is_dir()
+        def failed_services():
+            if not systemd:
+                return None
+            p = run(["systemctl", "--failed", "--type=service", "--no-legend",
+                     "--plain", "--no-pager"], check=False, timeout=30)
+            if p.returncode:
+                report["warnings"].append("systemctl --failed konnte nicht ausgewertet werden.")
+                return None
+            return sorted(line.split()[0] for line in p.stdout.splitlines()
+                          if line.strip() and line.split()[0].endswith(".service"))
+
+        def sha(path):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        suffixes = (".dpkg-dist", ".dpkg-old", ".dpkg-new", ".ucf-dist", ".ucf-old", ".ucf-new")
+        def artifacts():
+            result = {}
+            for directory, _, files in os.walk("/etc", followlinks=False):
+                for name in files:
+                    p = Path(directory) / name
+                    if p.name.endswith(suffixes) and not p.is_symlink() and p.is_file():
+                        try:
+                            result[str(p)] = sha(p)
+                        except OSError as exc:
+                            report["warnings"].append(f"Konfigurationsartefakt nicht lesbar: {p}: {exc}")
+            return result
+
+        def artifact_report(before, after):
+            fresh = sorted(after.keys() - before.keys())
+            changed = sorted(k for k in before.keys() & after.keys() if before[k] != after[k])
+            unchanged = sorted(k for k in before.keys() & after.keys() if before[k] == after[k])
+            result = {"new": fresh, "changed": changed, "unchanged": unchanged,
+                      "removed": sorted(before.keys() - after.keys())}
+            if not dry:
+                # Diff nur auf dem Zielserver. Keine Konfigurationskopien,
+                # keine geheimen Diffs auf dem Controller.
+                with open(report_dir / "apt_diff.log", "w", encoding="utf-8") as out:
+                    for name in fresh + changed:
+                        suffix = next(s for s in suffixes if name.endswith(s))
+                        original = Path(name[:-len(suffix)])
+                        print("\n=== " + str(original) + " / " + name + " ===", file=out)
+                        if original.is_file():
+                            p = run(["diff", "-u", "--", original, name], check=False,
+                                    timeout=60, record=False)
+                            out.write(p.stdout)
+                            if p.returncode > 1:
+                                report["warnings"].append("Diff fehlgeschlagen: " + name)
+                        else:
+                            print("Original fehlt.", file=out)
+            return result
+
+        def kernel():
+            container = False
+            if shutil.which("systemd-detect-virt"):
+                container = run(["systemd-detect-virt", "--container"], check=False,
+                                record=False, timeout=10).returncode == 0
+            if os.environ.get("PATCH_VIRT") in ("lxc", "docker", "container", "containerd",
+                                                "podman", "openvz", "systemd-nspawn"):
+                container = True
+            running = os.uname().release
+            installed = sorted(Path("/boot").glob("vmlinuz-*")) if not container else []
+            versions = [x.name[len("vmlinuz-"):] for x in installed]
+            newest = None
+            if versions:
+                p = subprocess.run(["sort", "-V"], input="\n".join(versions) + "\n",
+                                   stdout=subprocess.PIPE, text=True, check=True, env=env)
+                newest = p.stdout.splitlines()[-1]
+            return {"container": container, "running": running, "boot_images": versions,
+                    "newest_boot_image": newest,
+                    "running_differs_from_newest": None if newest is None else newest != running,
+                    "reboot_required": Path("/run/reboot-required").exists(),
+                    "reboot_packages": Path("/run/reboot-required.pkgs").read_text(
+                        errors="replace").splitlines() if Path("/run/reboot-required.pkgs").is_file() else []}
+
+        # Standard-OpenSSH-Serverkonfiguration (keine Client-Konfiguration,
+        # keine privaten Host-Keys, keine kompletten /etc-Backups).
+        main_conf = Path("/etc/ssh/sshd_config")
+        conf_dir = Path("/etc/ssh/sshd_config.d")
+        sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").is_file() else None)
+
+        ssh_guard_parent = "/run"
+
+        class SSHGuard:
+            def __init__(self):
+                self.saved = {}
+                self.path = None
+                self.directory_existed = False
+                self.directory_stat = None
+                self.effective = None
+                self.armed = False
+                self.active_service_before = None
+                self.socket_before = False
+
+            def active(self):
+                if not sshd:
+                    return []
+                if not main_conf.is_file() or main_conf.is_symlink():
+                    raise RuntimeError("SSH-Hauptkonfiguration fehlt oder ist ein Symlink.")
+                if conf_dir.is_symlink() or (conf_dir.exists() and not conf_dir.is_dir()):
+                    raise RuntimeError("SSH-Konfigurationsverzeichnis ist kein regulaeres Verzeichnis.")
+                files = [main_conf] + sorted(conf_dir.glob("*.conf"))
+                for p in files:
+                    if p.is_symlink() or not p.is_file():
+                        raise RuntimeError(f"SSH-Konfiguration nicht regulaer: {p}")
+                    # Externe Includes oder breite Globs koennen nicht sicher
+                    # mit der Standardkonfiguration geschuetzt werden.
+                    for line in p.read_text(errors="replace").splitlines():
+                        if not re.match(r"^\s*Include(?:\s+|\s*=)", line, re.I):
+                            continue
+                        parts = shlex.split(re.sub(r"^\s*Include\s*=\s*", "Include ", line, flags=re.I), comments=True, posix=True)
+                        for include in parts[1:]:
+                            if include not in ("/etc/ssh/sshd_config.d/*.conf", "sshd_config.d/*.conf"):
+                                raise RuntimeError("Nicht unterstuetztes SSH-Include: " + include)
+                return files
+
+            def verify(self):
+                run([sshd, "-t"], timeout=30)
+                output = run([sshd, "-T"], timeout=30, record=False).stdout
+                return hashlib.sha256(output.encode()).hexdigest()
+
+            def start(self):
+                if not sshd:
+                    if os.environ.get("PATCH_CONNECTION") in ("ssh", "smart", "paramiko", "paramiko_ssh"):
+                        raise RuntimeError("SSH-Verbindung vorhanden, aber OpenSSH-sshd nicht gefunden.")
+                    report["ssh"]["status"] = "not_installed"
+                    return
+                files = self.active()
+                self.effective = self.verify()
+                report["ssh"]["status"] = "validated_before"
+                if dry:
+                    return
+                # Nur temporaer auf dem Zielsystem, root-only und nicht in /var/backups.
+                if systemd:
+                    for unit in ("ssh.service", "sshd.service"):
+                        if run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=10).returncode == 0:
+                            self.active_service_before = unit
+                            break
+                    self.socket_before = run(["systemctl", "is-active", "--quiet", "ssh.socket"], check=False, timeout=10).returncode == 0
+                self.path = Path(tempfile.mkdtemp(prefix="ansible-apt-ssh-", dir=ssh_guard_parent))
+                report["ssh"]["temporary_guard"] = str(self.path)
+                self.directory_existed = conf_dir.is_dir()
+                if self.directory_existed:
+                    self.directory_stat = conf_dir.stat()
+                try:
+                    for index, p in enumerate(files):
+                        snap = self.path / str(index)
+                        st = p.stat()
+                        shutil.copy2(p, snap)
+                        digest = sha(snap)
+                        if digest != sha(p):
+                            raise RuntimeError("SSH-Konfiguration wurde zeitgleich geaendert: " + str(p))
+                        self.saved[p] = (snap, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), digest)
+                except Exception:
+                    shutil.rmtree(self.path)
+                    self.path = None
+                    report["ssh"].pop("temporary_guard", None)
+                    raise
+                self.armed = True
+
+            def same(self, p, saved):
+                if p.is_symlink() or not p.is_file():
+                    return False
+                _, uid, gid, mode, digest = saved
+                st = p.stat()
+                return (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), sha(p)) == (uid, gid, mode, digest)
+
+            def restore_file(self, p, saved):
+                snap, uid, gid, mode, _ = saved
+                p.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                fd, tempname = tempfile.mkstemp(prefix=".ansible-ssh-", dir=p.parent)
+                os.close(fd)
+                try:
+                    shutil.copy2(snap, tempname)
+                    os.chown(tempname, uid, gid)
+                    os.chmod(tempname, mode)
+                    os.replace(tempname, p)
+                finally:
+                    if os.path.lexists(tempname):
+                        os.unlink(tempname)
+
+            def finish(self):
+                if not self.path or not self.armed:
+                    return
+                # Keine Wiederherstellung durch Symlink-Pfade hindurch.
+                if main_conf.parent.is_symlink() or conf_dir.is_symlink():
+                    raise RuntimeError("SSH-Konfigurationspfad wurde zum Symlink; manuell pruefen.")
+                if self.directory_existed:
+                    if not conf_dir.exists():
+                        conf_dir.mkdir()
+                    os.chown(conf_dir, self.directory_stat.st_uid, self.directory_stat.st_gid)
+                    os.chmod(conf_dir, stat.S_IMODE(self.directory_stat.st_mode))
+                for p, saved in self.saved.items():
+                    if not self.same(p, saved):
+                        self.restore_file(p, saved)
+                        report["ssh"]["restored"].append(str(p))
+                # Neue aktive Snippets deaktivieren und im privaten Bericht
+                # separat erhalten, statt ihre Inhalte zu verwerfen.
+                for p in sorted(conf_dir.glob("*.conf")):
+                    if p not in self.saved:
+                        quarantine = report_dir / "ssh-new-snippets"
+                        quarantine.mkdir(mode=0o700, exist_ok=True)
+                        target = quarantine / p.name
+                        shutil.move(str(p), str(target))
+                        report["ssh"]["quarantined"].append(str(p))
+                self.active()
+                after = self.verify()
+                if after != self.effective:
+                    report["warnings"].append("Effektive globale SSH-Einstellungen haben sich trotz Dateischutz geaendert (z.B. neue OpenSSH-Defaults). Bitte pruefen.")
+                if report["ssh"]["restored"] or report["ssh"]["quarantined"]:
+                    # Erst nach erfolgreichem sshd -t, niemals blind neu starten.
+                    active_unit = None
+                    if systemd:
+                        for unit in ("ssh.service", "sshd.service"):
+                            if run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=10).returncode == 0:
+                                active_unit = unit
+                                break
+                    if active_unit:
+                        run(["systemctl", "reload", active_unit], timeout=60)
+                    elif not systemd and shutil.which("service"):
+                        run(["service", "ssh", "reload"], timeout=60)
+                    else:
+                        report["warnings"].append("Kein aktiver SSH-Dienst zum Reload gefunden (ggf. Socket-Aktivierung).")
+                # Falls ein Paket den vorher aktiven SSH-Dienst oder Socket
+                # gestoppt hat, nach erfolgreicher Syntaxpruefung wieder starten.
+                if systemd:
+                    if self.socket_before and run(["systemctl", "is-active", "--quiet", "ssh.socket"], check=False, timeout=10).returncode != 0:
+                        run(["systemctl", "start", "ssh.socket"], timeout=60)
+                    if self.active_service_before and run(["systemctl", "is-active", "--quiet", self.active_service_before], check=False, timeout=10).returncode != 0:
+                        run(["systemctl", "start", self.active_service_before], timeout=60)
+                for p, saved in self.saved.items():
+                    if not self.same(p, saved):
+                        raise RuntimeError("SSH-Konfiguration konnte nicht exakt wiederhergestellt werden: " + str(p))
+                report["ssh"]["status"] = "validated_after"
+                shutil.rmtree(self.path)
+                self.path = None
+                report["ssh"].pop("temporary_guard", None)
+
+        def parse_plan(text):
+            install, remove = [], []
+            for line in text.splitlines():
+                if line.startswith("Inst "):
+                    install.append(line.split()[1])
+                elif line.startswith("Remv ") or line.startswith("Purg "):
+                    remove.append(line.split()[1])
+            return {"install_or_upgrade": install, "remove": remove}
+
+        protected = re.compile(os.environ["PATCH_PROTECTED_REGEX"])
+        def guard_removals(plan):
+            current_kernel = os.uname().release
+            bad = [p for p in plan["remove"]
+                   if protected.search(p.split(":")[0]) or current_kernel in p]
+            if bad:
+                raise RuntimeError("Geschuetzte Pakete wuerden entfernt: " + ", ".join(bad))
+            if plan["remove"] and not flag("PATCH_ALLOW_REMOVALS"):
+                raise RuntimeError("Dist-Upgrade plant Paketentfernungen: " + ", ".join(plan["remove"]))
+
+        apt = ["apt-get", "-o", "DPkg::Lock::Timeout=" + str(integer("PATCH_LOCK_TIMEOUT")),
+               "-o", "Acquire::Retries=0", "-o", "Acquire::http::Timeout=15",
+               "-o", "Acquire::https::Timeout=15", "-o", "Dpkg::Options::=--force-confold"]
+
+        guard = SSHGuard()
+        before_packages = None
+        before_artifacts = None
+        before_services = None
+        before_kernel = None
+        run_errors = []
+        patch_lock = None
+        try:
+            if not dry:
+                # Verhindert zwei gleichzeitig laufende Instanzen dieses
+                # Playbooks. APT-eigene Locks bleiben unangetastet.
+                fd = os.open("/run/lock/ansible-apt-patch.lock",
+                             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                patch_lock = os.fdopen(fd, "w")
+                try:
+                    fcntl.flock(patch_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("Anderer Ansible-APT-Lauf ist bereits aktiv.")
+                root.mkdir(parents=True, mode=0o700, exist_ok=True)
+                if root.is_symlink() or root.stat().st_uid != 0:
+                    raise RuntimeError("Berichtsverzeichnis muss root gehoeren und darf kein Symlink sein.")
+                root.chmod(0o700)
+                report_dir.mkdir(mode=0o700)
+                log = open(report_dir / "apt.log", "x", encoding="utf-8")
+
+            report["disk_before"] = disk()
+            if not dry:
+                diagnostics()
+            if dry:
+                if run(["dpkg", "--audit"], record=False, timeout=60).stdout.strip():
+                    raise RuntimeError("dpkg --audit meldet einen unvollstaendigen Paketzustand.")
+            else:
+                health()
+            before_packages = packages()
+            before_artifacts = artifacts()
+            before_services = failed_services()
+            before_kernel = kernel()
+            report["kernel_before"] = before_kernel
+            report["failed_services_before"] = before_services
+            report["held_packages"] = run(["apt-mark", "showhold"], record=False, timeout=60).stdout.splitlines()
+            guard.start()
+
+            if not dry:
+                stamp = root / ".last-successful-cache-update"
+                age = time.time() - stamp.stat().st_mtime if stamp.is_file() else float("inf")
+                lists_available = any(Path("/var/lib/apt/lists").glob("*_Packages*"))
+                # Nur ein selbst erfolgreich ausgefuehrtes, striktes Update
+                # zaehlt als frischer Paketcache.
+                if age < 0 or age >= integer("PATCH_CACHE_VALID") or not lists_available:
+                    last = None
+                    for attempt in range(integer("PATCH_UPDATE_ATTEMPTS")):
+                        last = run(apt + ["-o", "APT::Update::Error-Mode=any", "update"], check=False)
+                        if last.returncode == 0:
+                            stamp.touch()
+                            report["cache_updated"] = True
+                            break
+                        if attempt + 1 < integer("PATCH_UPDATE_ATTEMPTS"):
+                            time.sleep(integer("PATCH_RETRY_DELAY"))
+                    else:
+                        raise RuntimeError("APT-Update fehlgeschlagen; Upgrade wurde nicht begonnen.")
+                else:
+                    report["cache_updated"] = False
+
+            # Simulation verwendet vorhandenen Cache im Check-Mode.
+            plan = parse_plan(run(apt + ["-s", "dist-upgrade"]).stdout)
+            report["upgrade_plan"] = plan
+            guard_removals(plan)
+            if flag("PATCH_SKIP_OPENSSH") and any(p.split(":")[0].startswith("openssh")
+                                                  for p in plan["install_or_upgrade"]):
+                raise RuntimeError("OpenSSH-Upgrade geplant; Host gemaess strikter SSH-Einstellung uebersprungen.")
+            if flag("PATCH_AUTOREMOVE"):
+                report["autoremove_plan_before"] = parse_plan(run(apt + ["-s", "autoremove"]).stdout)
+
+            if not dry:
+                # Keine Wiederholung eines fehlgeschlagenen dpkg-Laufs.
+                # --no-remove wird auch beim echten Upgrade erzwungen.
+                options = [] if flag("PATCH_ALLOW_REMOVALS") else ["--no-remove"]
+                run(apt + options + ["-y", "dist-upgrade"])
+                health()
+                if flag("PATCH_AUTOREMOVE"):
+                    auto_plan = parse_plan(run(apt + ["-s", "autoremove"]).stdout)
+                    report["autoremove_plan"] = auto_plan
+                    bad = [p for p in auto_plan["remove"]
+                           if protected.search(p.split(":")[0]) or os.uname().release in p]
+                    if bad:
+                        raise RuntimeError("Autoremove wuerde geschuetzte Pakete entfernen: " + ", ".join(bad))
+                    run(apt + ["-y", "autoremove"])
+                if flag("PATCH_AUTOCLEAN"):
+                    run(apt + ["-y", "autoclean"])
+                health()
+            report["status"] = "CHECK_OK" if dry else "OK"
+        except Exception as exc:
+            run_errors.append(str(exc))
+            report["status"] = "FAILED"
+        finally:
+            if not dry and guard.path:
+                try:
+                    guard.finish()
+                except Exception as exc:
+                    report["ssh"]["status"] = "RESTORE_FAILED"
+                    run_errors.append("SSH-Schutz: " + str(exc))
+                    report["status"] = "FAILED"
+            # Abschlussinformationen auch nach einem fehlgeschlagenen Upgrade.
+            for key, fn in (
+                ("package_changes", lambda: changes(before_packages, packages()) if before_packages is not None else None),
+                ("config_artifacts", lambda: artifact_report(before_artifacts, artifacts()) if before_artifacts is not None else None),
+                ("kernel_after", kernel),
+                ("disk_after", disk),
+                ("failed_services_after", failed_services),
+            ):
+                try:
+                    report[key] = fn()
+                except Exception as exc:
+                    run_errors.append(key + ": " + str(exc))
+                    report["status"] = "FAILED"
+            after_services = report.get("failed_services_after")
+            if before_services is not None and after_services is not None:
+                new_failed = sorted(set(after_services) - set(before_services))
+                report["new_failed_services"] = new_failed
+                if new_failed and flag("PATCH_FAIL_NEW_SERVICES"):
+                    run_errors.append("Neue fehlgeschlagene Dienste: " + ", ".join(new_failed))
+                    report["status"] = "FAILED"
+            kb = report.get("kernel_before") or {}
+            ka = report.get("kernel_after") or {}
+            report["new_kernel_images"] = sorted(set(ka.get("boot_images", [])) - set(kb.get("boot_images", []))) if kb else []
+            if not dry and log:
+                try:
+                    report["remaining_updates"] = run(["apt", "list", "--upgradable"],
+                                                        record=False, check=False, timeout=60).stdout.splitlines()
+                except Exception as exc:
+                    report["warnings"].append("Verbleibende Updates nicht ermittelbar: " + str(exc))
+                if report["status"] == "FAILED":
+                    try:
+                        diagnostics()
+                        read_logs()
+                    except Exception as exc:
+                        report["warnings"].append("Erweiterte Diagnose: " + str(exc))
+                # Rotation nur eigener, abgeschlossener Berichtslauf-Verzeichnisse.
+                cutoff = time.time() - integer("PATCH_RETENTION") * 86400
+                try:
+                    for p in root.iterdir():
+                        if (re.fullmatch(r"\d{8}T\d{6}Z-\d+", p.name) and not p.is_symlink()
+                                and p.is_dir() and p != report_dir and (p / "report.json").is_file()
+                                and p.stat().st_mtime < cutoff):
+                            shutil.rmtree(p)
+                except OSError as exc:
+                    report["warnings"].append("Log-Rotation: " + str(exc))
+            report["errors"] = run_errors
+            report["finished"] = utc()
+            if log:
+                try:
+                    with open(report_dir / "report.json", "x", encoding="utf-8") as f:
+                        json.dump(report, f, ensure_ascii=False, indent=2)
+                finally:
+                    log.close()
+            # Nur Metadaten; niemals Konfigurationsinhalte/SSH-Schluessel.
+            print(json.dumps(report, ensure_ascii=False))
+        if patch_lock is not None:
+            patch_lock.close()
+        sys.exit(0 if report["status"] in ("OK", "CHECK_OK") else 1)
+        PYTHON
       args:
         executable: /bin/bash
-      register: apt_precheck
-      changed_when: false
+      environment:
+        PATCH_DRY_RUN: "{{ ansible_check_mode | bool | string }}"
+        PATCH_RUN_ID: "{{ patch_run_id }}"
+        PATCH_REPORT_ROOT: "{{ patch_report_root }}"
+        PATCH_HOST: "{{ inventory_hostname }}"
+        PATCH_LOCK_TIMEOUT: "{{ apt_lock_timeout | string }}"
+        PATCH_CACHE_VALID: "{{ apt_cache_valid_time | string }}"
+        PATCH_UPDATE_ATTEMPTS: "{{ apt_update_attempts | string }}"
+        PATCH_RETRY_DELAY: "{{ apt_retry_delay | string }}"
+        PATCH_RETENTION: "{{ patch_report_retention_days | string }}"
+        PATCH_MIN_FREE_MB: "{{ patch_min_free_mb | string }}"
+        PATCH_MIN_BOOT_MB: "{{ patch_min_boot_mb | string }}"
+        PATCH_MIN_INODES: "{{ patch_min_free_inodes | string }}"
+        PATCH_ALLOW_REMOVALS: "{{ patch_allow_removals | bool | string }}"
+        PATCH_AUTOREMOVE: "{{ patch_autoremove | bool | string }}"
+        PATCH_AUTOCLEAN: "{{ patch_autoclean | bool | string }}"
+        PATCH_SKIP_OPENSSH: "{{ patch_skip_openssh_upgrade | bool | string }}"
+        PATCH_PROTECTED_REGEX: "{{ patch_protected_package_regex }}"
+        PATCH_FAIL_NEW_SERVICES: "{{ patch_fail_new_services | bool | string }}"
+        PATCH_VIRT: "{{ ansible_virtualization_type | default('unknown') }}"
+        PATCH_CONNECTION: "{{ ansible_connection | default('ssh') }}"
+      # Der lokale Prozess arbeitet unabhaengig von der SSH-ControlPersist-
+      # Sitzung weiter. Timeout ausreichend gross waehlen; keinen Lauf abbrechen.
+      async: "{{ 0 if ansible_check_mode else patch_async_timeout | int }}"
+      poll: "{{ 0 if ansible_check_mode else 15 }}"
+      check_mode: false
+      register: patch_result
       failed_when: false
+      changed_when: >-
+        not ansible_check_mode and
+        (patch_result.stdout | default('') | trim is match('^\{')) and
+        (
+          ((patch_result.stdout | trim | from_json).cache_updated | default(false)) or
+          (((patch_result.stdout | trim | from_json).package_changes | default({}, true)).installed | default([]) | length > 0) or
+          (((patch_result.stdout | trim | from_json).package_changes | default({}, true)).removed | default([]) | length > 0) or
+          (((patch_result.stdout | trim | from_json).package_changes | default({}, true)).updated | default([]) | length > 0)
+        )
+      ignore_unreachable: true
 
-    - name: Zeige APT Status vor Update
-      ansible.builtin.debug:
-        msg: "{{ apt_precheck.stdout_lines }}"
-
-
-    # ============================================================
-    # APT Paketquellen aktualisieren
-    #
-    # Falls apt update fehlschlägt, läuft der Rescue-Block und
-    # sammelt umfangreiche Diagnoseinformationen.
-    # ============================================================
-
-    - name: Paketquellen aktualisieren mit Fehlerdiagnose
-      block:
-
-        - name: Paketquellen aktualisieren
-          ansible.builtin.apt:
-            update_cache: true
-            cache_valid_time: "{{ apt_cache_valid_time }}"
-            lock_timeout: "{{ apt_lock_timeout }}"
-          register: update_result
-          retries: 2
-          delay: 15
-          until: update_result is succeeded
-
-
-      rescue:
-
-        # --------------------------------------------------------
-        # Ergebnis des fehlgeschlagenen Ansible-APT-Tasks
-        # --------------------------------------------------------
-
-        - name: Debug - Ansible APT Fehler
-          ansible.builtin.debug:
-            msg:
-              - "============================================================"
-              - "❌ APT UPDATE FEHLGESCHLAGEN"
-              - "============================================================"
-              - "Host: {{ inventory_hostname }}"
-              - "Message: {{ update_result.msg | default('Keine Meldung vorhanden') }}"
-              - "STDOUT: {{ update_result.stdout | default('Keine STDOUT-Ausgabe vorhanden') }}"
-              - "STDERR: {{ update_result.stderr | default('Keine STDERR-Ausgabe vorhanden') }}"
-              - "RC: {{ update_result.rc | default('nicht vorhanden') }}"
-
-
-        # --------------------------------------------------------
-        # APT-Locks NACH dem Fehler prüfen
-        # --------------------------------------------------------
-
-        - name: Debug - Prüfe APT Locks nach Fehler
-          ansible.builtin.shell: |
-            echo "===== APT / DPKG LOCKS NACH FEHLER ====="
-
-            for lock in \
-              /var/lib/dpkg/lock \
-              /var/lib/dpkg/lock-frontend \
-              /var/lib/apt/lists/lock \
-              /var/cache/apt/archives/lock
-            do
-              echo
-              echo "--- $lock ---"
-
-              if [ -e "$lock" ]; then
-                fuser -v "$lock" 2>&1 || echo "Kein Prozess hält diesen Lock."
-              else
-                echo "Lock-Datei existiert nicht."
-              fi
-            done
-
-            echo
-            echo "===== LAUFENDE APT / DPKG PROZESSE ====="
-
-            ps -eo pid,ppid,etime,state,wchan:30,cmd \
-              | grep -E '[a]pt|[d]pkg|[u]nattended' \
-              || echo "Keine laufenden APT/DPKG-Prozesse gefunden."
-
-            echo
-            echo "===== SYSTEMD APT SERVICES ====="
-
-            systemctl --no-pager --full status \
-              apt-daily.service \
-              apt-daily-upgrade.service \
-              unattended-upgrades.service \
-              2>&1 || true
-
-          args:
-            executable: /bin/bash
-          register: apt_lock_debug
-          changed_when: false
-          failed_when: false
-
-        - name: Debug - Zeige Lock Informationen
-          ansible.builtin.debug:
-            msg: "{{ apt_lock_debug.stdout_lines }}"
-
-
-        # --------------------------------------------------------
-        # Logs von unattended-upgrades und APT ausgeben
-        # --------------------------------------------------------
-
-        - name: Debug - Letzte APT und unattended-upgrades Logs
-          ansible.builtin.shell: |
-            echo "===== UNATTENDED-UPGRADES LOG ====="
-
-            if [ -f /var/log/unattended-upgrades/unattended-upgrades.log ]; then
-              tail -n 50 /var/log/unattended-upgrades/unattended-upgrades.log
-            else
-              echo "Logdatei nicht vorhanden."
-            fi
-
-            echo
-            echo "===== UNATTENDED-UPGRADES DPKG LOG ====="
-
-            if [ -f /var/log/unattended-upgrades/unattended-upgrades-dpkg.log ]; then
-              tail -n 50 /var/log/unattended-upgrades/unattended-upgrades-dpkg.log
-            else
-              echo "Logdatei nicht vorhanden."
-            fi
-
-            echo
-            echo "===== APT TERM LOG ====="
-
-            if [ -f /var/log/apt/term.log ]; then
-              tail -n 50 /var/log/apt/term.log
-            else
-              echo "Logdatei nicht vorhanden."
-            fi
-
-            echo
-            echo "===== APT HISTORY LOG ====="
-
-            if [ -f /var/log/apt/history.log ]; then
-              tail -n 50 /var/log/apt/history.log
-            else
-              echo "Logdatei nicht vorhanden."
-            fi
-
-          args:
-            executable: /bin/bash
-          register: apt_log_debug
-          changed_when: false
-          failed_when: false
-
-        - name: Debug - Zeige APT Logs
-          ansible.builtin.debug:
-            msg: "{{ apt_log_debug.stdout_lines }}"
-
-
-        # --------------------------------------------------------
-        # Diagnostisches apt-get update
-        #
-        # Maximal 60 Sekunden Gesamtlaufzeit.
-        #
-        # Kein zusätzlicher Retry durch APT.
-        # HTTP/HTTPS Timeout auf 15 Sekunden.
-        # Lock-Wartezeit nur 10 Sekunden.
-        #
-        # Dadurch werden auch DNS-, IPv4/IPv6-, Repository-
-        # oder Netzwerkprobleme sichtbar.
-        # --------------------------------------------------------
-
-        - name: Debug - Diagnostisches apt-get update
-          ansible.builtin.shell: |
-            timeout 60s \
-              apt-get \
-              -o DPkg::Lock::Timeout=10 \
-              -o Acquire::Retries=0 \
-              -o Acquire::http::Timeout=15 \
-              -o Acquire::https::Timeout=15 \
-              update 2>&1
-          args:
-            executable: /bin/bash
-          register: apt_manual_debug
-          changed_when: false
-          failed_when: false
-
-        - name: Debug - Zeige diagnostische apt-get Ausgabe
-          ansible.builtin.debug:
-            msg:
-              - "============================================================"
-              - "APT-GET UPDATE DEBUG"
-              - "============================================================"
-              - "Returncode: {{ apt_manual_debug.rc }}"
-              - "{{ apt_manual_debug.stdout_lines }}"
-
-
-        # --------------------------------------------------------
-        # Host bewusst als fehlgeschlagen markieren.
-        #
-        # Es werden ausdrücklich KEINE Lock-Dateien gelöscht.
-        # --------------------------------------------------------
-
-        - name: APT Update endgültig als fehlgeschlagen markieren
-          ansible.builtin.fail:
-            msg: >-
-              APT Update auf {{ inventory_hostname }} ist fehlgeschlagen.
-              Die Diagnoseinformationen wurden unmittelbar davor ausgegeben.
-              APT/dpkg-Lock-Dateien wurden aus Sicherheitsgründen nicht
-              automatisch entfernt.
-
-
-    # ============================================================
-    # Kernelstand VOR dem Upgrade erfassen
-    # ============================================================
-
-    - name: Ermittle neuesten installierten Kernel vor dem Upgrade
-      ansible.builtin.shell: |
-        set -o pipefail
-
-        ls -1 /boot/vmlinuz-* 2>/dev/null \
-          | sort -V \
-          | tail -n 1 \
-          | sed 's#.*/vmlinuz-##' || true
-      args:
-        executable: /bin/bash
-      register: kernel_before
-      changed_when: false
-      failed_when: false
-
-
-    # ============================================================
-    # APT Upgrade
-    # ============================================================
-
-    - name: Installierte Pakete aktualisieren
-      ansible.builtin.apt:
-        upgrade: dist
-        lock_timeout: "{{ apt_lock_timeout }}"
-      register: upgrade_result
-      retries: 2
-      delay: 15
-      until: upgrade_result is succeeded
-
-
-    # ============================================================
-    # APT Bereinigung getrennt vom Upgrade
-    # ============================================================
-
-    - name: Nicht mehr benötigte Pakete entfernen und Cache bereinigen
-      ansible.builtin.apt:
-        autoremove: true
-        autoclean: true
-        lock_timeout: "{{ apt_lock_timeout }}"
-      register: cleanup_result
-      retries: 2
-      delay: 15
-      until: cleanup_result is succeeded
-
-
-    # ============================================================
-    # Kernelstand NACH dem Upgrade erfassen
-    # ============================================================
-
-    - name: Ermittle neuesten installierten Kernel nach dem Upgrade
-      ansible.builtin.shell: |
-        set -o pipefail
-
-        ls -1 /boot/vmlinuz-* 2>/dev/null \
-          | sort -V \
-          | tail -n 1 \
-          | sed 's#.*/vmlinuz-##' || true
-      args:
-        executable: /bin/bash
-      register: kernel_after
-      changed_when: false
-      failed_when: false
-
-    - name: Ermittle aktuell laufenden Kernel
-      ansible.builtin.command:
-        cmd: uname -r
-      register: running_kernel
-      changed_when: false
-
-
-    # ============================================================
-    # Reboot-Check
-    # ============================================================
-
-    - name: Prüfe ob Neustart erforderlich ist
-      ansible.builtin.stat:
-        path: /var/run/reboot-required
-      register: reboot_check
-
-    - name: Setze Kernel- und Reboot-Status
+    - name: JSON-Ergebnis einlesen
       ansible.builtin.set_fact:
+        patch_summary: "{{ patch_result.stdout | trim | from_json }}"
+      when: patch_result.stdout | default('') | trim is match('^\{')
 
-        kernel_updated_during_run: >-
-          {{
-            kernel_before.stdout | trim != kernel_after.stdout | trim
-            and
-            kernel_after.stdout | trim != ''
-          }}
+    - name: Fehlendes Ergebnis als Fehler festhalten
+      ansible.builtin.set_fact:
+        patch_summary:
+          host: "{{ inventory_hostname }}"
+          run_id: "{{ patch_run_id }}"
+          status: FAILED
+          errors:
+            - "Kein auswertbares Ergebnis. Zielserver und async-Job pruefen; falls SSH unzugaenglich, Proxmox-Konsole verwenden."
+          report_dir: "{{ patch_report_root }}/{{ patch_run_id }}"
+      when: patch_summary is not defined
 
-        running_kernel_outdated: >-
-          {{
-            kernel_after.stdout | trim != ''
-            and
-            running_kernel.stdout | trim != kernel_after.stdout | trim
-          }}
+    - name: Permanente SSH-Verbindung trennen
+      ansible.builtin.meta: reset_connection
+      when:
+        - not ansible_check_mode
+        - patch_summary.status == 'OK' or (patch_summary.ssh | default({})).status | default('') == 'validated_after'
 
-        reboot_required: >-
-          {{
-            reboot_check.stat.exists | default(false)
-          }}
+    - name: Neue SSH-Verbindung und Ansible-Zugriff testen
+      ansible.builtin.wait_for_connection:
+        timeout: 90
+        connect_timeout: 10
+        sleep: 5
+      register: patch_ssh_test
+      ignore_errors: true
+      ignore_unreachable: true
+      when:
+        - not ansible_check_mode
+        - patch_summary.status == 'OK' or (patch_summary.ssh | default({})).status | default('') == 'validated_after'
 
+    - name: Frischen Verbindungsstatus zum Abschlussbericht hinzufuegen
+      ansible.builtin.set_fact:
+        patch_summary: >-
+          {{ patch_summary | combine({
+              'connection_test': (
+                'skipped' if ansible_check_mode or (patch_ssh_test.skipped | default(false))
+                else ('failed' if (patch_ssh_test.failed | default(false) or patch_ssh_test.unreachable | default(false)) else 'success')
+              )
+            }) }}
 
-    # ============================================================
-    # Neue / geänderte Paket-Konfigurationsdateien suchen
-    #
-    # dpkg-dist = neue Paketversion einer Konfiguration
-    # dpkg-old  = vorherige Konfiguration
-    # dpkg-new  = neue / temporäre Paketkonfiguration
-    # ucf-dist  = neue UCF-Konfiguration
-    # ucf-old   = vorherige UCF-Konfiguration
-    # ============================================================
+    - name: Host bei fehlgeschlagenem Verbindungstest als Fehler markieren
+      ansible.builtin.set_fact:
+        patch_summary: "{{ patch_summary | combine({'status': 'FAILED', 'errors': (patch_summary.errors | default([])) + ['Neue SSH-Verbindung fehlgeschlagen. Proxmox-Konsole verwenden.']}) }}"
+      when: patch_summary.connection_test == 'failed'
 
-    - name: Suche nach neuen oder geänderten Konfigurationsdateien
-      ansible.builtin.find:
-        paths: /etc
-        recurse: true
-        file_type: file
-        patterns:
-          - "*.dpkg-dist"
-          - "*.dpkg-old"
-          - "*.dpkg-new"
-          - "*.ucf-dist"
-          - "*.ucf-old"
-      register: new_config_files
-
-
-    # ============================================================
-    # Liste der gefundenen Dateien schreiben
-    # ============================================================
-
-    - name: Schreibe Liste der gefundenen Konfigurationsdateien
-      ansible.builtin.copy:
-        dest: "{{ new_files_log }}"
-        owner: root
-        group: root
-        mode: '0644'
-        content: |
-          === Neue / geänderte Paket-Konfigurationsdateien ===
-          Host: {{ inventory_hostname }}
-          Systemname: {{ ansible_hostname }}
-          Datum: {{ ansible_date_time.iso8601 }}
-          Anzahl: {{ new_config_files.matched }}
-          ====================================================
-
-          {% if new_config_files.matched | int > 0 %}
-          {% for config_file in new_config_files.files %}
-          {{ config_file.path }}
-          {% endfor %}
-          {% else %}
-          Keine neuen oder geänderten Paket-Konfigurationsdateien gefunden.
-          {% endif %}
-
-
-    # ============================================================
-    # Paket-Konfigurationsdateien sichern
-    #
-    # Die komplette Verzeichnisstruktur wird erhalten.
-    #
-    # Beispiel:
-    #
-    # /etc/nginx/nginx.conf.dpkg-dist
-    #
-    # wird:
-    #
-    # /var/backups/apt_config_DATE/
-    #   artifacts/etc/nginx/nginx.conf.dpkg-dist
-    # ============================================================
-
-    - name: Erzeuge Verzeichnisstruktur für Paket-Konfigurationsdateien
+    - name: Sicheren zentralen Berichtsordner anlegen
       ansible.builtin.file:
-        path: "{{ backup_dir }}/artifacts{{ item.path | dirname }}"
+        path: "{{ patch_controller_report_root }}/{{ patch_run_id }}"
         state: directory
-        owner: root
-        group: root
-        mode: '0755'
-      loop: "{{ new_config_files.files }}"
-      loop_control:
-        label: "{{ item.path }}"
-      when: new_config_files.matched | int > 0
+        mode: '0700'
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode
 
-    - name: Sichere neue oder geänderte Paket-Konfigurationsdateien
+    - name: Zentralen JSON-Bericht pro Host schreiben (keine Konfigurationsinhalte)
       ansible.builtin.copy:
-        src: "{{ item.path }}"
-        dest: "{{ backup_dir }}/artifacts{{ item.path }}"
-        remote_src: true
-        mode: preserve
-      loop: "{{ new_config_files.files }}"
-      loop_control:
-        label: "{{ item.path }}"
-      when: new_config_files.matched | int > 0
+        dest: "{{ patch_controller_report_root }}/{{ patch_run_id }}/{{ patch_host_slug }}.json"
+        content: "{{ patch_summary | to_nice_json }}\n"
+        mode: '0600'
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode
 
-
-    # ============================================================
-    # Zugehörige Originaldateien ermitteln
-    # ============================================================
-
-    - name: Prüfe ob Originaldateien existieren
-      ansible.builtin.stat:
-        path: "{{ original_path }}"
-      vars:
-        original_path: >-
-          {{
-            item.path
-            | regex_replace(
-                '\.(dpkg-dist|dpkg-old|dpkg-new|ucf-dist|ucf-old)$',
-                ''
-              )
-          }}
-      loop: "{{ new_config_files.files }}"
-      loop_control:
-        label: "{{ item.path }}"
-      register: original_files
-      when: new_config_files.matched | int > 0
-
-
-    # ============================================================
-    # Originaldateien sichern
-    #
-    # Auch hier bleibt die komplette Pfadstruktur erhalten.
-    #
-    # Beispiel:
-    #
-    # /etc/nginx/nginx.conf
-    #
-    # wird:
-    #
-    # /var/backups/apt_config_DATE/
-    #   originals/etc/nginx/nginx.conf
-    # ============================================================
-
-    - name: Erzeuge Verzeichnisstruktur für Originaldateien
-      ansible.builtin.file:
-        path: "{{ backup_dir }}/originals{{ original_path | dirname }}"
-        state: directory
-        owner: root
-        group: root
-        mode: '0755'
-      vars:
-        original_path: >-
-          {{
-            item.item.path
-            | regex_replace(
-                '\.(dpkg-dist|dpkg-old|dpkg-new|ucf-dist|ucf-old)$',
-                ''
-              )
-          }}
-      loop: "{{ original_files.results | default([]) }}"
-      loop_control:
-        label: "{{ original_path }}"
+    - name: Optionaler Neustart (nur VM/Bare Metal bei reboot-required)
+      ansible.builtin.reboot:
+        reboot_timeout: "{{ patch_reboot_timeout }}"
+        test_command: whoami
+      register: patch_reboot_result
       when:
-        - item.stat is defined
-        - item.stat.exists | default(false)
+        - not ansible_check_mode
+        - patch_auto_reboot | bool
+        - patch_summary.status == 'OK'
+        - not (patch_summary.kernel_after.container | default(true) | bool)
+        - patch_summary.kernel_after.reboot_required | default(false) | bool
+      ignore_errors: true
+      ignore_unreachable: true
 
-    - name: Sichere vorhandene Originaldateien
+    - name: Neustartergebnis erfassen
+      ansible.builtin.set_fact:
+        patch_summary: >-
+          {{ patch_summary | combine({
+             'reboot': (
+               'skipped' if (patch_reboot_result.skipped | default(false))
+               else ('failed' if (patch_reboot_result.failed | default(false) or patch_reboot_result.unreachable | default(false))
+               else 'success')
+             )
+          }) }}
+
+    - name: Fehler beim Neustart markieren
+      ansible.builtin.set_fact:
+        patch_summary: "{{ patch_summary | combine({'status': 'FAILED', 'errors': (patch_summary.errors | default([])) + ['Automatischer Neustart fehlgeschlagen.']}) }}"
+      when: patch_summary.reboot == 'failed'
+
+    - name: Zentralen Abschlussbericht aktualisieren
       ansible.builtin.copy:
-        src: "{{ original_path }}"
-        dest: "{{ backup_dir }}/originals{{ original_path }}"
-        remote_src: true
-        mode: preserve
-      vars:
-        original_path: >-
-          {{
-            item.item.path
-            | regex_replace(
-                '\.(dpkg-dist|dpkg-old|dpkg-new|ucf-dist|ucf-old)$',
-                ''
-              )
-          }}
-      loop: "{{ original_files.results | default([]) }}"
-      loop_control:
-        label: "{{ original_path }}"
-      when:
-        - item.stat is defined
-        - item.stat.exists | default(false)
-
-
-    # ============================================================
-    # Diff-Log initialisieren
-    # ============================================================
-
-    - name: Initialisiere Diff-Log
-      ansible.builtin.copy:
-        dest: "{{ diff_log }}"
-        owner: root
-        group: root
-        mode: '0644'
-        content: |
-          === APT Konfigurationsänderungen ===
-          Host: {{ inventory_hostname }}
-          Systemname: {{ ansible_hostname }}
-          Datum: {{ ansible_date_time.iso8601 }}
-          Anzahl gefundener Paketdateien: {{ new_config_files.matched }}
-          ====================================
-
-
-    # ============================================================
-    # Diffs zwischen Original und Paketdatei erzeugen
-    #
-    # diff:
-    # RC 0 = identisch
-    # RC 1 = Unterschiede
-    #
-    # RC 1 ist daher kein Fehler.
-    # ============================================================
-
-    - name: Erzeuge Diff für gefundene Konfigurationsdateien
-      ansible.builtin.shell: |
-        {
-          echo
-          echo "============================================================"
-          echo "Paketdatei: {{ item.item.path }}"
-          echo "Original:   {{ original_path }}"
-          echo "============================================================"
-
-          if [ -f {{ original_path | quote }} ]; then
-
-            diff -u \
-              --label {{ original_path | quote }} \
-              --label {{ item.item.path | quote }} \
-              {{ original_path | quote }} \
-              {{ item.item.path | quote }} || true
-
-          else
-
-            echo "Originaldatei nicht vorhanden."
-
-          fi
-
-        } >> {{ diff_log | quote }}
-      args:
-        executable: /bin/bash
-      vars:
-        original_path: >-
-          {{
-            item.item.path
-            | regex_replace(
-                '\.(dpkg-dist|dpkg-old|dpkg-new|ucf-dist|ucf-old)$',
-                ''
-              )
-          }}
-      loop: "{{ original_files.results | default([]) }}"
-      loop_control:
-        label: "{{ item.item.path }}"
-      changed_when: false
-      when:
-        - item.item is defined
-
-
-    # ============================================================
-    # Zusammenfassung
-    # ============================================================
+        dest: "{{ patch_controller_report_root }}/{{ patch_run_id }}/{{ patch_host_slug }}.json"
+        content: "{{ patch_summary | to_nice_json }}\n"
+        mode: '0600'
+      delegate_to: localhost
+      become: false
+      when: not ansible_check_mode
 
     - name: Zusammenfassung anzeigen
       ansible.builtin.debug:
         msg:
+          - "Host: {{ inventory_hostname }} | Status: {{ patch_summary.status }}"
+          - "APT-Cache aktualisiert: {{ patch_summary.cache_updated | default('nicht ausgefuehrt') }}"
+          - "Installiert: {{ ((patch_summary.package_changes | default({}, true)).installed | default([])) | length }} | Geaendert: {{ ((patch_summary.package_changes | default({}, true)).updated | default([])) | length }} | Entfernt: {{ ((patch_summary.package_changes | default({}, true)).removed | default([])) | length }}"
+          - "SSH: {{ patch_summary.ssh | default({}) }} | Verbindungstest: {{ patch_summary.connection_test }}"
+          - "Neue Konfigurationsartefakte: {{ ((patch_summary.config_artifacts | default({}, true)).new | default([])) }}"
+          - "Geaenderte Konfigurationsartefakte: {{ ((patch_summary.config_artifacts | default({}, true)).changed | default([])) }}"
+          - "Neue fehlgeschlagene Dienste: {{ patch_summary.new_failed_services | default([]) }}"
+          - "Kernel: {{ patch_summary.kernel_after | default({}) }} | Automatischer Neustart: {{ patch_summary.reboot }}"
+          - "Warnungen: {{ patch_summary.warnings | default([]) }}"
+          - "Fehler: {{ patch_summary.errors | default([]) }}"
+          - "Remote-Bericht: {{ patch_summary.report_dir | default('kein Log im Check-Mode', true) }}"
+          - "Controller-Bericht: {{ 'kein Log im Check-Mode' if ansible_check_mode else patch_controller_report_root ~ '/' ~ patch_run_id }}"
 
-          - "============================================================"
-          - "APT UPDATE / UPGRADE ABGESCHLOSSEN"
-          - "============================================================"
+    - name: Optionale Matrix-Benachrichtigung je Host
+      ansible.builtin.uri:
+        url: "{{ patch_matrix_url | regex_replace('/+$', '') }}/_matrix/client/v3/rooms/{{ patch_matrix_room_id | urlencode }}/send/m.room.message/{{ (patch_run_id ~ '-' ~ patch_host_slug) | urlencode }}"
+        method: PUT
+        headers:
+          Authorization: "Bearer {{ patch_matrix_access_token }}"
+        body_format: json
+        body:
+          msgtype: m.text
+          body: >-
+            APT {{ inventory_hostname }}: {{ patch_summary.status }}.
+            SSH-Verbindung: {{ patch_summary.connection_test }}.
+            Neustart: {{ patch_summary.reboot }}.
+            Neue fehlgeschlagene Dienste: {{ patch_summary.new_failed_services | default([]) | join(', ') }}.
+        status_code: 200
+        validate_certs: true
+        timeout: 15
+      delegate_to: localhost
+      become: false
+      no_log: true
+      register: patch_matrix_result
+      ignore_errors: true
+      when:
+        - patch_matrix_enabled | bool
+        - not ansible_check_mode
 
-          - >-
-            {{
-              '🔄 APT-Paketcache wurde aktualisiert'
-              if update_result.changed
-              else
-              '✅ APT-Paketcache war noch aktuell'
-            }}
+    - name: Matrix-Fehler ohne Token ausgeben
+      ansible.builtin.debug:
+        msg: "Matrix-Benachrichtigung fehlgeschlagen; Patchstatus unveraendert."
+      when:
+        - patch_matrix_enabled | bool
+        - not ansible_check_mode
+        - patch_matrix_result.failed | default(false)
 
-          - >-
-            {{
-              '📦 Pakete wurden aktualisiert'
-              if upgrade_result.changed
-              else
-              '✅ Keine Paketupdates erforderlich'
-            }}
-
-          - >-
-            {{
-              '🧹 Nicht mehr benötigte Pakete wurden entfernt / Cache bereinigt'
-              if cleanup_result.changed
-              else
-              '✅ Keine APT-Bereinigung erforderlich'
-            }}
-
-          - "📁 Backup-Verzeichnis: {{ backup_dir }}"
-
-          - "📄 Konfigurationsdateien gefunden: {{ new_config_files.matched }}"
-
-          - "📝 Dateiliste: {{ new_files_log }}"
-
-          - "🔍 Diff-Log: {{ diff_log }}"
-
-          - >-
-            {{
-              '🧩 Während dieses Laufs wurde ein neuer Kernel installiert'
-              if kernel_updated_during_run
-              else
-              '✅ Während dieses Laufs wurde kein neuer Kernel installiert'
-            }}
-
-          - >-
-            {{
-              '⚠️ Laufender Kernel ' ~ running_kernel.stdout ~
-              ' entspricht nicht dem neuesten installierten Kernel ' ~
-              kernel_after.stdout
-              if running_kernel_outdated
-              else
-              '✅ Laufender Kernel ist aktuell'
-            }}
-
-          - >-
-            {{
-              '♻️ Neustart erforderlich'
-              if reboot_required
-              else
-              '✅ Kein Neustart erforderlich'
-            }}
-
-          - "🚀 APT Update & Upgrade auf {{ inventory_hostname }} abgeschlossen"
+    - name: Fehlgeschlagenen Host markieren und weitere Batches stoppen
+      ansible.builtin.fail:
+        msg: "APT-Lauf auf {{ inventory_hostname }} fehlgeschlagen. Bericht: {{ patch_summary.report_dir | default('nicht vorhanden', true) }}"
+      when: patch_summary.status == 'FAILED'
